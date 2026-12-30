@@ -1,507 +1,659 @@
 import '../styles/main.scss';
-import loadingMessages from './loading-messages.json';
-import designLoadingMessages from './loading-messages-design.json';
-import { getApiBaseUrl, getFilenameFromUrl, scrapeDesign } from './scrape-session';
+import { getApiBaseUrl, scrapeDesign } from './scrape-session';
+import { createAurora } from './aurora';
+import {
+  designMarkdown,
+  planPrompt,
+  type Capture,
+  type StudioMode,
+  type StudioPlan,
+} from '@grabby/core';
+import { packEntries, starterEntries, zipEntries } from './studio-export';
 
-const form = document.querySelector<HTMLFormElement>('#scrape-form');
-const input = document.querySelector<HTMLInputElement>('#url-input');
-const status = document.querySelector<HTMLElement>('#status');
-const button = document.querySelector<HTMLButtonElement>('#submit-btn');
-const workspace = document.querySelector<HTMLElement>('#workspace');
-const pillRail = document.querySelector<HTMLElement>('#pill-rail');
-const previewPane = document.querySelector<HTMLElement>('#preview-pane');
-const splitPanel = document.querySelector<HTMLElement>('#split-panel');
-const markdownPreview = document.querySelector<HTMLElement>('#markdown-preview');
-const resultMessage = document.querySelector<HTMLElement>('#result-message');
-const activeFileName = document.querySelector<HTMLElement>('#active-file-name');
-const copyButton = document.querySelector<HTMLButtonElement>('#copy-btn');
-const copyTooltip = document.querySelector<HTMLElement>('#copy-tooltip');
-const closePreviewButton = document.querySelector<HTMLButtonElement>('#close-preview-btn');
-const modeToggle = document.querySelector<HTMLElement>('#mode-toggle');
-const modeOptions = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mode]'));
-
-const API_BASE_URL = getApiBaseUrl();
-const LOADING_TICK_MS = 1400;
-const HEALTH_REQUEST_TIMEOUT_MS = 5000;
-const WARMUP_MAX_ATTEMPTS = 6;
-const WARMUP_BASE_DELAY_MS = 1200;
-const SESSION_STORAGE_KEY = 'grabby-session-history';
-const WEBGL_UNSUPPORTED_MESSAGE =
-  'Seems like WebGL2 is not supported by your browser 😰 Please update it to access the experience.';
-const WARMUP_MESSAGES = [
-  'Waking backend service...',
-  'Waiting for API container to start...',
-  'Booting browser runtime on the server...',
-  'Checking service readiness...',
-  'Almost ready...',
-] as const;
-
-type ScrapeUnsupportedResponse = {
-  status: 'unsupported';
-  reason: 'webgl-heavy-unsupported';
-  message: string;
-};
-
-type ScrapeErrorResponse = {
-  error?: string;
-};
-
-type ScrapeItem = {
-  id: string;
-  sourceUrl: string;
-  hostname: string;
-  filename: string;
-  markdown: string;
-  mode: Mode;
-  createdAt: number;
-};
-
-type Mode = 'markdown' | 'design';
-
-type StoredSessionState = {
-  scrapeHistory: ScrapeItem[];
-  activeScrapeId: string | null;
-  isPreviewOpen: boolean;
-};
-
-let scrapeHistory: ScrapeItem[] = [];
-let activeScrapeId: string | null = null;
-let isPreviewOpen = false;
-let loadingTimer: number | null = null;
-let copyTooltipTimer: number | null = null;
-let loadingIndex = 0;
-let activeLoadingMessages: readonly string[] = loadingMessages;
-let hasWarmedUp = false;
-let warmupPromise: Promise<void> | null = null;
-let mode: Mode = 'markdown';
-
-const setStatus = (message: string): void => {
-  if (!status) return;
-  status.hidden = false;
-  status.textContent = message;
-};
-
-const getNavigationType = (): string | undefined => {
-  const entries = performance.getEntriesByType('navigation');
-  const firstEntry = entries[0];
-  if (firstEntry && 'type' in firstEntry) {
-    return String((firstEntry as PerformanceNavigationTiming).type);
+function el<T extends HTMLElement = HTMLElement>(id: string): T {
+  const value = document.getElementById(id);
+  if (!value) throw new Error('Missing interface element: ' + id);
+  return value as T;
+}
+const setSkyVisible = createAurora(el<HTMLCanvasElement>('aurora'));
+const form = el<HTMLFormElement>('composer'),
+  brief = el<HTMLTextAreaElement>('brief'),
+  followUp = el<HTMLInputElement>('prompt');
+let prompt: HTMLInputElement | HTMLTextAreaElement = brief;
+brief.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    form.requestSubmit();
   }
-  return undefined;
-};
+});
+const messages = el('messages'),
+  modes = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mode]'));
+const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+const dialog = el<HTMLDialogElement>('reset-dialog'),
+  select = el<HTMLSelectElement>('section-select'),
+  image = el<HTMLImageElement>('screenshot');
+const api = getApiBaseUrl();
+let mode: StudioMode = 'auto',
+  current: Capture | undefined,
+  lastPlan: StudioPlan | undefined;
+let active: AbortController | undefined,
+  generation = 0;
 
-const persistSessionState = (): void => {
-  const payload: StoredSessionState = {
-    scrapeHistory,
-    activeScrapeId,
-    isPreviewOpen,
-  };
-  window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload));
-};
+// Remove any history left by the pre-studio UI; no new state is persisted.
+try {
+  sessionStorage.removeItem('grabby-session-history');
+} catch {
+  /* Storage can be unavailable. */
+}
 
-const restoreSessionState = (): void => {
-  const navigationType = getNavigationType();
-  if (navigationType === 'reload') {
-    window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    return;
+const options = el<HTMLButtonElement>('options');
+const choices = el('choices');
+const defaultPlaceholder = prompt.placeholder;
+function showChoices(open: boolean) {
+  if (options.hidden) return;
+  choices.hidden = !open;
+  options.setAttribute('aria-expanded', String(open));
+  if (open) modes.find((button) => button.dataset.mode === mode)?.focus();
+}
+options.addEventListener('click', () => showChoices(choices.hidden));
+form.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !options.hidden && !choices.hidden) {
+    event.preventDefault();
+    showChoices(false);
+    options.focus();
   }
-
-  const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
-  if (!raw) return;
-  try {
-    const parsed = JSON.parse(raw) as StoredSessionState;
-    if (Array.isArray(parsed.scrapeHistory)) {
-      scrapeHistory = parsed.scrapeHistory;
-      activeScrapeId = parsed.activeScrapeId;
-      isPreviewOpen = Boolean(parsed.isPreviewOpen);
-      const activeExists = scrapeHistory.some((item) => item.id === activeScrapeId);
-      if (!activeExists) {
-        activeScrapeId = null;
-      }
-      if (!activeScrapeId) {
-        isPreviewOpen = false;
-      }
-    }
-  } catch {
-    window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+});
+function dismissChoices(event: Event) {
+  if (
+    !choices.hidden &&
+    event.target instanceof Node &&
+    !choices.contains(event.target) &&
+    !options.contains(event.target)
+  )
+    showChoices(false);
+}
+document.addEventListener('pointerdown', dismissChoices);
+document.addEventListener('focusin', dismissChoices);
+function setMode(next: StudioMode) {
+  showChoices(false);
+  const label = next.charAt(0).toUpperCase() + next.slice(1);
+  options.title = 'Task mode: ' + label;
+  options.setAttribute('aria-label', 'Choose task mode, current mode ' + label);
+  el('composer-hint').textContent = label + ' mode. Enter to send. One website at a time.';
+  prompt.placeholder =
+    next === 'auto' ? defaultPlaceholder : label + ' · Paste a link or add instructions';
+  mode = next;
+  modes.forEach((button) =>
+    button.setAttribute('aria-pressed', String(button.dataset.mode === next)),
+  );
+}
+modes.forEach((button) =>
+  button.addEventListener('click', () => {
+    setMode(button.dataset.mode as StudioMode);
+    prompt.focus();
+  }),
+);
+function setCompact(compact: boolean) {
+  const focused = document.activeElement === prompt;
+  prompt = compact ? followUp : brief;
+  brief.hidden = compact;
+  followUp.hidden = !compact;
+  options.hidden = !compact;
+  choices.hidden = compact;
+  options.setAttribute('aria-expanded', 'false');
+  el('brief-help').hidden = compact;
+  el('examples').hidden = compact;
+  document.querySelector('.skip')?.setAttribute('href', '#' + prompt.id);
+  if (focused) prompt.focus();
+}
+function activate() {
+  document.body.classList.add('active');
+  setSkyVisible(false);
+  el('welcome').hidden = true;
+  if (!brief.hidden) {
+    brief.value = '';
+    setCompact(true);
+    setMode(mode);
   }
+  messages.hidden = false;
+  el('reset').hidden = false;
+}
+const preferences = el<HTMLDialogElement>('preferences');
+el('appearance').addEventListener('click', () => preferences.showModal());
+preferences.addEventListener('change', (event) => {
+  const option = event.target;
+  if (option instanceof HTMLInputElement && option.checked)
+    document.documentElement.dataset[option.name] = option.value;
+});
+document
+  .querySelectorAll('iconify-icon')
+  .forEach((icon) => icon.setAttribute('aria-hidden', 'true'));
+const favicon = el<HTMLImageElement>('favicon');
+favicon.onerror = () => {
+  favicon.hidden = true;
 };
-
-const getActiveScrape = (): ScrapeItem | null =>
-  scrapeHistory.find((item) => item.id === activeScrapeId) ?? null;
-
-const downloadMarkdown = (content: string, filename: string): void => {
-  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = objectUrl;
-  anchor.download = filename;
-  anchor.click();
-  URL.revokeObjectURL(objectUrl);
-};
-
-const setMarkdownPreview = (content: string): void => {
-  if (!markdownPreview) return;
-  markdownPreview.textContent = content;
-};
-
-const setResultMessage = (message: string): void => {
-  if (!resultMessage) return;
-  resultMessage.textContent = message;
-};
-
-const setResultControlsState = (hasActiveItem: boolean): void => {
-  if (copyButton) copyButton.disabled = !hasActiveItem;
-};
-
-const stopLoadingMessages = (): void => {
-  if (!status) return;
-
-  if (loadingTimer) {
-    window.clearInterval(loadingTimer);
-    loadingTimer = null;
-  }
-  status.classList.remove('status--loading');
-  const spinner = status.querySelector<HTMLElement>('.status__spinner');
-  spinner?.remove();
-};
-
-const renderLoadingStatus = (message: string): void => {
-  if (!status) return;
-  status.innerHTML =
-    '<span class="status__spinner" aria-hidden="true"><svg width="60" height="60" viewBox="0 0 50 50"><g transform="rotate(0 25 25)"><rect x="24" y="10" width="2" height="4" fill="#10B981"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(30 25 25)"><rect x="24" y="10" width="2" height="4" fill="#60A5FA"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0.1s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(60 25 25)"><rect x="24" y="10" width="2" height="4" fill="#10B981"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0.2s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(90 25 25)"><rect x="24" y="10" width="2" height="4" fill="#60A5FA"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0.30000000000000004s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(120 25 25)"><rect x="24" y="10" width="2" height="4" fill="#10B981"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0.4s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(150 25 25)"><rect x="24" y="10" width="2" height="4" fill="#60A5FA"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0.5s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(180 25 25)"><rect x="24" y="10" width="2" height="4" fill="#10B981"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0.6000000000000001s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(210 25 25)"><rect x="24" y="10" width="2" height="4" fill="#60A5FA"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0.7000000000000001s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(240 25 25)"><rect x="24" y="10" width="2" height="4" fill="#10B981"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0.8s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(270 25 25)"><rect x="24" y="10" width="2" height="4" fill="#60A5FA"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="0.9s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(300 25 25)"><rect x="24" y="10" width="2" height="4" fill="#10B981"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="1s" repeatCount="indefinite"></animateTransform></rect></g><g transform="rotate(330 25 25)"><rect x="24" y="10" width="2" height="4" fill="#60A5FA"><animateTransform attributeName="transform" type="scale" values="1,1;1,2;1,1" dur="1s" begin="1.1s" repeatCount="indefinite"></animateTransform></rect></g></svg></span><span class="status__text"></span>';
-  const textElement = status.querySelector<HTMLElement>('.status__text');
-  if (textElement) {
-    textElement.textContent = message;
-  }
-};
-
-const setModeToggleDisabled = (disabled: boolean): void => {
-  if (!modeToggle) return;
-  modeToggle.classList.toggle('mode-toggle--disabled', disabled);
-  for (const option of modeOptions) {
-    option.disabled = disabled;
-  }
-};
-
-const updateModeUi = (): void => {
-  for (const option of modeOptions) {
-    const optionMode = option.dataset.mode;
-    const isActive = optionMode === mode;
-    option.classList.toggle('mode-toggle__option--active', isActive);
-    option.setAttribute('aria-pressed', String(isActive));
-  }
-  if (button) {
-    button.textContent = mode === 'design' ? 'Generate DESIGN.md' : 'Extract Markdown';
-  }
-};
-
-const setLoadingMessageSet = (targetMode: Mode): void => {
-  activeLoadingMessages = targetMode === 'design' ? designLoadingMessages : loadingMessages;
-};
-
-const startLoadingMessages = (): void => {
-  if (!status) return;
-  stopLoadingMessages();
-  loadingIndex = 0;
-  status.classList.add('status--loading');
-  renderLoadingStatus(activeLoadingMessages[loadingIndex] ?? 'Loading...');
-
-  loadingTimer = window.setInterval(() => {
-    const nextIndex = Math.min(loadingIndex + 1, activeLoadingMessages.length - 2);
-    loadingIndex = nextIndex;
-    const message = activeLoadingMessages[nextIndex] ?? 'Loading...';
-    const textElement = status.querySelector<HTMLElement>('.status__text');
-    if (textElement) {
-      textElement.textContent = message;
-    }
-  }, LOADING_TICK_MS);
-};
-
-const finishLoadingMessages = (): void => {
-  stopLoadingMessages();
-  setStatus(activeLoadingMessages[activeLoadingMessages.length - 1] ?? 'Done');
-};
-
-const waitFor = async (ms: number): Promise<void> =>
-  new Promise((resolve) => {
-    window.setTimeout(resolve, ms);
+function message(role: 'user' | 'agent', text: string, state = '') {
+  const article = document.createElement('article');
+  article.setAttribute('aria-label', role === 'user' ? 'You' : 'Grabby');
+  article.className = 'message ' + role + ' ' + state;
+  const content = document.createElement('div');
+  content.className = 'message-content';
+  content.textContent = text;
+  article.append(content);
+  messages.append(article);
+  messages.scrollTop = messages.scrollHeight;
+  return { article, content };
+}
+function action(label: string, handler: () => void): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'quiet';
+  button.textContent = label;
+  button.addEventListener('click', handler);
+  return button;
+}
+function busy(value: boolean) {
+  const transfer = document.activeElement === el(value ? 'send' : 'cancel');
+  el('send').hidden = value;
+  el('cancel').hidden = !value;
+  if (transfer) el(value ? 'cancel' : 'prompt').focus();
+  options.disabled = value;
+  showChoices(false);
+  prompt.readOnly = value;
+  modes.forEach((button) => (button.disabled = value));
+  form.setAttribute('aria-busy', String(value));
+}
+function feedback(text: string) {
+  el('feedback').textContent = text;
+}
+function download(filename: string, value: string | Uint8Array, mime = 'text/plain;charset=utf-8') {
+  const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : value;
+  const buffer = new ArrayBuffer(bytes.length);
+  new Uint8Array(buffer).set(bytes);
+  const url = URL.createObjectURL(new Blob([buffer], { type: mime }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  feedback('Download started: ' + filename);
+}
+const slug = (capture: Capture) => new URL(capture.source).hostname.replace(/[^a-z0-9.-]/gi, '-');
+function exportPack(capture: Capture, instruction: string) {
+  download(
+    slug(capture) + '-context.zip',
+    zipEntries(packEntries(capture, instruction)),
+    'application/zip',
+  );
+}
+function exportStarter(capture: Capture, instruction: string) {
+  download(
+    slug(capture) + '-astro-starter.zip',
+    zipEntries(starterEntries(capture, instruction)),
+    'application/zip',
+  );
+}
+function tab(name: string, focus = false) {
+  tabs.forEach((button) => {
+    const selected = button.dataset.tab === name;
+    button.setAttribute('aria-selected', String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    el('panel-' + button.dataset.tab).hidden = !selected;
+    if (selected && focus) button.focus();
   });
-
-const isApiHealthy = async (): Promise<boolean> => {
-  const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), HEALTH_REQUEST_TIMEOUT_MS);
-
+}
+tabs.forEach((button, i) => {
+  button.addEventListener('click', () => tab(button.dataset.tab ?? 'content'));
+  button.addEventListener('keydown', (event) => {
+    const next =
+      event.key === 'ArrowRight'
+        ? (i + 1) % tabs.length
+        : event.key === 'ArrowLeft'
+          ? (i + tabs.length - 1) % tabs.length
+          : event.key === 'Home'
+            ? 0
+            : event.key === 'End'
+              ? tabs.length - 1
+              : -1;
+    if (next !== -1) {
+      event.preventDefault();
+      tab(tabs[next]?.dataset.tab ?? 'content', true);
+    }
+  });
+});
+function renderSection() {
+  const selected = current?.sections.find((section) => section.id === select.value);
+  const dl = el('section-style');
+  dl.replaceChildren();
+  el('section-text').textContent = selected?.text ?? 'No section observations.';
+  Object.entries(selected?.style ?? {}).forEach(([key, value]) => {
+    const dt = document.createElement('dt'),
+      dd = document.createElement('dd');
+    dt.textContent = key;
+    dd.textContent = value;
+    dl.append(dt, dd);
+  });
+}
+select.addEventListener('change', renderSection);
+image.addEventListener('click', (event) => {
+  if (!current?.screenshot) return;
+  const rect = image.getBoundingClientRect();
+  const x = ((event.clientX - rect.left) / rect.width) * current.screenshot.width,
+    y = ((event.clientY - rect.top) / rect.height) * current.screenshot.height;
+  const hit = current.sections
+    .filter((s) => x >= s.x && x <= s.x + s.width && y >= s.y && y <= s.y + s.height)
+    .sort((a, b) => a.width * a.height - b.width * b.height)[0];
+  if (hit) {
+    select.value = hit.id;
+    renderSection();
+  }
+});
+const generate = el<HTMLButtonElement>('ai-generate');
+const preview = el('ai-preview');
+const aiStatus = el('ai-status');
+let designJob: AbortController | undefined;
+function clearDesign() {
+  designJob?.abort();
+  designJob = undefined;
+  generate.disabled = false;
+  el<HTMLDetailsElement>('ai-design').open = false;
+  aiStatus.textContent = '';
+  preview.textContent = '';
+  preview.hidden = true;
+  el('ai-download').hidden = true;
+}
+generate.addEventListener('click', async () => {
+  if (!current || designJob) return;
+  const job = new AbortController();
+  designJob = job;
+  generate.disabled = true;
+  aiStatus.textContent = 'Generating DESIGN.md…';
   try {
-    const response = await fetch(`${API_BASE_URL}/health`, {
-      method: 'GET',
+    const text = await scrapeDesign(current.source, job.signal);
+    if (job.signal.aborted) return;
+    if (!text.trim()) throw new Error('The generator returned an empty document.');
+    preview.textContent = text;
+    preview.hidden = false;
+    el('ai-download').hidden = false;
+    aiStatus.textContent = 'Generated DESIGN.md is ready to review.';
+  } catch (error) {
+    if (!job.signal.aborted)
+      aiStatus.textContent = error instanceof Error ? error.message : 'Generation failed.';
+  } finally {
+    if (designJob === job) {
+      designJob = undefined;
+      generate.disabled = false;
+    }
+  }
+});
+el('ai-download').addEventListener('click', () => {
+  if (preview.textContent) download('DESIGN.md', preview.textContent, 'text/markdown');
+});
+function render(capture: Capture, plan: StudioPlan) {
+  clearDesign();
+  document.querySelectorAll('.message-actions[data-artifact]').forEach((node) => node.remove());
+  current = capture;
+  el('workbench').hidden = false;
+  document.body.classList.add('has-artifact');
+  el('source-title').textContent = capture.title;
+  favicon.hidden = !capture.favicon;
+  if (capture.favicon) favicon.src = capture.favicon;
+  else favicon.removeAttribute('src');
+  el('visual-label').textContent = 'Desktop capture';
+  const link = el<HTMLAnchorElement>('source-url');
+  link.href = capture.source;
+  link.textContent = capture.source;
+  el('content').textContent = capture.markdown || 'No readable content was captured.';
+  el('warnings').textContent = capture.warnings.join(' ');
+  el('visual-grid').hidden = !capture.screenshot;
+  el('visual-empty').hidden = Boolean(capture.screenshot);
+  el<HTMLButtonElement>('image-download').disabled = !capture.screenshot;
+  image.removeAttribute('src');
+  if (capture.screenshot) {
+    image.src = 'data:image/jpeg;base64,' + capture.screenshot.data;
+    el('visual-label').textContent =
+      capture.screenshot.width +
+      ' × ' +
+      capture.screenshot.height +
+      ' · Desktop' +
+      (capture.screenshot.truncated ? ' (bounded)' : '');
+  }
+  select.replaceChildren();
+  select.disabled = !capture.sections.length;
+  capture.sections.forEach((section) =>
+    select.add(new Option(section.label + ' · ' + section.id, section.id)),
+  );
+  renderSection();
+  const design = el('design');
+  design.replaceChildren();
+  Object.entries(capture.tokens).forEach(([group, values]) => {
+    const card = document.createElement('details');
+    card.open = ['colors', 'fonts'].includes(group);
+    card.className = 'token-group ' + group;
+    const heading = document.createElement('summary');
+    heading.textContent =
+      (
+        {
+          colors: 'Color palette',
+          fonts: 'Typography',
+          fontSizes: 'Type scale',
+          radii: 'Corner radii',
+        } as Record<string, string>
+      )[group] ?? group;
+    const count = document.createElement('span');
+    count.textContent = String(values.length);
+    heading.append(count);
+    card.append(heading);
+    const list = document.createElement('div');
+    list.className = 'token-list';
+    for (const value of values) {
+      const token = action('', async () => {
+        try {
+          await navigator.clipboard.writeText(value);
+          feedback('Copied ' + value);
+          token.classList.add('copied');
+          window.setTimeout(() => token.classList.remove('copied'), 1400);
+        } catch {
+          feedback('Clipboard unavailable. Download Tokens JSON for the raw values.');
+        }
+      });
+      token.className = 'token';
+      token.title = 'Copy ' + value;
+      const label = document.createElement('span');
+      label.textContent = value;
+      if (group === 'colors' && CSS.supports('color', value)) {
+        const swatch = document.createElement('span');
+        swatch.className = 'swatch';
+        swatch.style.backgroundColor = value;
+        token.append(swatch);
+        const sample = document.createElement('canvas').getContext('2d');
+        if (sample) {
+          sample.fillStyle = value;
+          sample.fillRect(0, 0, 1, 1);
+          const rgba = Array.from(sample.getImageData(0, 0, 1, 1).data);
+          if (rgba[3] === 255) rgba.pop();
+          label.textContent =
+            '#' +
+            rgba
+              .map((n) => n.toString(16).padStart(2, '0'))
+              .join('')
+              .toUpperCase();
+        }
+      } else if (group === 'fonts') {
+        const sample = document.createElement('span');
+        sample.className = 'type-sample';
+        sample.setAttribute('aria-hidden', 'true');
+        sample.textContent = 'Aa';
+        sample.style.fontFamily = value;
+        token.append(sample);
+        label.textContent = value.split(',')[0]?.replace(/["']/g, '') || value;
+      }
+      token.setAttribute(
+        'aria-label',
+        'Copy ' + label.textContent + (label.textContent === value ? '' : ' · ' + value),
+      );
+      token.append(label);
+      list.append(token);
+    }
+    if (!values.length) list.textContent = 'No values observed.';
+    card.append(list);
+    design.append(card);
+  });
+  const pages = el('pages');
+  pages.replaceChildren();
+  const origin = new URL(capture.source).origin;
+  const internal = capture.links.filter((item) => {
+    try {
+      return new URL(item.url).origin === origin;
+    } catch {
+      return false;
+    }
+  });
+  el('pages-count').textContent = internal.length + ' same-site links';
+  for (const item of internal) {
+    const button = action((item.label || new URL(item.url).pathname) + ' — ' + item.url, () => {
+      setMode('capture');
+      prompt.value = item.url;
+      prompt.focus();
+      feedback('Ready to capture this page.');
+    });
+    if (capture.favicon) {
+      const icon = new Image(20, 20);
+      icon.alt = '';
+      icon.src = capture.favicon;
+      icon.onerror = () => icon.remove();
+      button.prepend(icon);
+    }
+    pages.append(button);
+  }
+  if (!internal.length) pages.textContent = 'No same-site links were discovered.';
+  tab(
+    plan.mode === 'inspect'
+      ? 'visual'
+      : plan.mode === 'explore'
+        ? 'pages'
+        : plan.mode === 'build'
+          ? 'design'
+          : 'content',
+  );
+}
+function resultActions(content: HTMLElement, capture: Capture, plan: StudioPlan) {
+  const actions = document.createElement('div');
+  actions.className = 'message-actions';
+  actions.dataset.artifact = 'true';
+  actions.append(
+    action('View results', () => {
+      const selected = tabs.find((button) => button.getAttribute('aria-selected') === 'true');
+      selected?.focus();
+      selected?.scrollIntoView({ block: 'center' });
+    }),
+  );
+  if (plan.mode === 'build')
+    actions.append(
+      action('Download Astro starter', () => exportStarter(capture, plan.instruction)),
+    );
+  content.append(actions);
+  messages.scrollTop = messages.scrollHeight;
+}
+async function run(plan: StudioPlan, raw: string) {
+  activate();
+  message('user', raw);
+  prompt.value = '';
+  feedback('');
+  const pending = message('agent', 'Connecting to the capture service…', 'loading');
+  const controller = new AbortController();
+  active = controller;
+  const runId = ++generation;
+  busy(true);
+  let timeout: number | undefined;
+  try {
+    if (!api)
+      throw new Error('Capture service URL is not configured. Set VITE_API_BASE_URL in apps/web.');
+    timeout = window.setTimeout(() => controller.abort('timeout'), 150000);
+    pending.content.textContent =
+      'Capturing the page and collecting available context. A cold Render service may take longer.';
+    const response = await fetch(api + '/capture', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: plan.url, scope: plan.scope }),
       signal: controller.signal,
     });
-    return response.ok;
-  } catch {
-    return false;
-  } finally {
-    window.clearTimeout(timeoutId);
-  }
-};
-
-const warmupService = async (): Promise<void> => {
-  if (hasWarmedUp) return;
-  if (warmupPromise) {
-    await warmupPromise;
-    return;
-  }
-
-  warmupPromise = (async () => {
-    for (let attempt = 0; attempt < WARMUP_MAX_ATTEMPTS; attempt += 1) {
-      const messageIndex = Math.min(attempt, WARMUP_MESSAGES.length - 1);
-      setStatus(WARMUP_MESSAGES[messageIndex] ?? 'Waking backend service...');
-
-      const healthy = await isApiHealthy();
-      if (healthy) {
-        hasWarmedUp = true;
-        setStatus('All services are ready. Starting extraction...');
-        return;
-      }
-
-      const isFinalAttempt = attempt === WARMUP_MAX_ATTEMPTS - 1;
-      if (isFinalAttempt) {
-        break;
-      }
-
-      const retryDelayMs = WARMUP_BASE_DELAY_MS * 2 ** attempt;
-      setStatus(
-        `Startup in progress (attempt ${attempt + 1}/${WARMUP_MAX_ATTEMPTS}). Retrying in ${Math.ceil(retryDelayMs / 1000)}s...`,
-      );
-      await waitFor(retryDelayMs);
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? 'Capture failed. Check the service and try again.');
     }
-
-    throw new Error('Startup in progress. Please wait a moment and try again.');
-  })();
-
-  try {
-    await warmupPromise;
-  } finally {
-    warmupPromise = null;
-  }
-};
-
-const syncScreenState = (): void => {
-  const hasResults = scrapeHistory.length > 0;
-  const hasActivePreview = isPreviewOpen && getActiveScrape() !== null;
-  document.body.classList.toggle('ui--empty', !hasResults);
-  document.body.classList.toggle('ui--results', hasResults);
-  document.body.classList.toggle('ui--list-only', hasResults && !hasActivePreview);
-  document.body.classList.toggle('ui--preview-open', hasResults && hasActivePreview);
-  if (status) {
-    status.hidden = !hasResults;
-  }
-  if (workspace) {
-    workspace.hidden = !hasResults;
-  }
-  if (previewPane) {
-    previewPane.hidden = !hasResults || !hasActivePreview;
-  }
-  if (splitPanel) {
-    splitPanel.hidden = !hasResults || !hasActivePreview;
-  }
-};
-
-const renderPills = (): void => {
-  if (!pillRail) return;
-  pillRail.replaceChildren();
-  const sortedHistory = [...scrapeHistory].sort((a, b) => b.createdAt - a.createdAt);
-  for (const item of sortedHistory) {
-    const pill = document.createElement('article');
-    pill.className = `pill-card ${item.id === activeScrapeId ? 'pill-card--active' : ''}`;
-
-    const openButton = document.createElement('button');
-    openButton.type = 'button';
-    openButton.className = 'pill-card__open';
-    openButton.dataset.scrapeId = item.id;
-    openButton.setAttribute('aria-pressed', String(item.id === activeScrapeId && isPreviewOpen));
-    openButton.innerHTML = `<span class="pill-card__icon"><iconify-icon icon="solar:document-text-outline"></iconify-icon></span><span class="pill-card__meta"><strong>${item.filename}</strong><small>Document · MD</small></span>`;
-
-    const downloadAction = document.createElement('button');
-    downloadAction.type = 'button';
-    downloadAction.className = 'pill-card__download';
-    downloadAction.dataset.downloadId = item.id;
-    downloadAction.setAttribute('aria-label', `Download ${item.filename}`);
-    downloadAction.innerHTML = `<iconify-icon icon="solar:download-outline"></iconify-icon><span>Download</span>`;
-
-    pill.append(openButton, downloadAction);
-    pillRail.append(pill);
-  }
-};
-
-const renderActivePreview = (): void => {
-  const active = getActiveScrape();
-  if (!splitPanel || !activeFileName) return;
-
-  if (!active || !isPreviewOpen) {
-    setResultControlsState(false);
-    setMarkdownPreview('');
-    setResultMessage('Select a file from the left pane to preview markdown.');
-    activeFileName.textContent = '';
-    activeFileName.hidden = true;
-    splitPanel.classList.add('split-panel--empty');
-    return;
-  }
-
-  splitPanel.classList.remove('split-panel--empty');
-  activeFileName.hidden = false;
-  activeFileName.textContent = active.filename;
-  setMarkdownPreview(active.markdown);
-  setResultMessage('Preview, copy, or download this markdown output.');
-  setResultControlsState(true);
-};
-
-const renderWorkspace = (): void => {
-  syncScreenState();
-  renderPills();
-  renderActivePreview();
-};
-
-const addScrapeItem = (sourceUrl: string, markdown: string, itemMode: Mode): void => {
-  const markdownFilename = getFilenameFromUrl(sourceUrl);
-  const filename = itemMode === 'design' ? 'DESIGN.md' : markdownFilename.filename;
-  const item: ScrapeItem = {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    sourceUrl,
-    hostname: markdownFilename.hostname,
-    filename,
-    markdown,
-    mode: itemMode,
-    createdAt: Date.now(),
-  };
-  scrapeHistory.push(item);
-  activeScrapeId = null;
-  isPreviewOpen = false;
-  persistSessionState();
-  renderWorkspace();
-};
-
-const showCopiedTooltip = (): void => {
-  if (!copyTooltip) return;
-  if (copyTooltipTimer) {
-    window.clearTimeout(copyTooltipTimer);
-  }
-  copyTooltip.hidden = false;
-  copyTooltipTimer = window.setTimeout(() => {
-    if (copyTooltip) {
-      copyTooltip.hidden = true;
-    }
-  }, 1200);
-};
-
-pillRail?.addEventListener('click', (event) => {
-  const target = event.target;
-  if (!(target instanceof HTMLElement)) return;
-  const downloadAction = target.closest<HTMLButtonElement>('button[data-download-id]');
-  if (downloadAction) {
-    const item = scrapeHistory.find((entry) => entry.id === downloadAction.dataset.downloadId);
-    if (item) {
-      downloadMarkdown(item.markdown, item.filename);
-      setStatus(`${item.filename} downloaded.`);
-    }
-    return;
-  }
-
-  const openButton = target.closest<HTMLButtonElement>('button[data-scrape-id]');
-  if (openButton) {
-    activeScrapeId = openButton.dataset.scrapeId ?? null;
-    isPreviewOpen = true;
-    persistSessionState();
-    renderWorkspace();
-  }
-});
-
-copyButton?.addEventListener('click', async () => {
-  const active = getActiveScrape();
-  if (!active) return;
-  await navigator.clipboard.writeText(active.markdown);
-  showCopiedTooltip();
-  setStatus('Copied to clipboard.');
-});
-
-closePreviewButton?.addEventListener('click', () => {
-  isPreviewOpen = false;
-  activeScrapeId = null;
-  persistSessionState();
-  renderWorkspace();
-});
-
-restoreSessionState();
-updateModeUi();
-renderWorkspace();
-
-modeOptions.forEach((option) => {
-  option.addEventListener('click', () => {
-    const selectedMode = option.dataset.mode;
-    if (selectedMode === 'markdown' || selectedMode === 'design') {
-      mode = selectedMode;
-      updateModeUi();
-    }
-  });
-});
-
-form?.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const url = input?.value.trim();
-
-  if (!url) {
-    setStatus('Please enter a valid URL.');
-    return;
-  }
-
-  try {
-    if (!API_BASE_URL) {
-      throw new Error('VITE_API_BASE_URL is not configured. Please set it in the web environment.');
-    }
-    setResultMessage('Working on your extraction...');
-    if (button) button.disabled = true;
-    setModeToggleDisabled(true);
-    const requestMode = mode;
-    setLoadingMessageSet(requestMode);
-    await warmupService();
-    startLoadingMessages();
-
-    let output = '';
-    if (requestMode === 'markdown') {
-      const response = await fetch(`${API_BASE_URL}/scrape`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url }),
-      });
-
-      if (!response.ok) {
-        const payload = (await response.json().catch(() => null)) as ScrapeErrorResponse | null;
-        throw new Error(payload?.error ?? 'Failed to generate markdown.');
-      }
-
-      const contentType = response.headers.get('content-type') ?? '';
-      if (contentType.includes('application/json')) {
-        const payload = (await response.json()) as ScrapeUnsupportedResponse;
-        output =
-          payload.reason === 'webgl-heavy-unsupported'
-            ? payload.message
-            : WEBGL_UNSUPPORTED_MESSAGE;
-      } else {
-        output = await response.text();
-      }
-    } else {
-      output = await scrapeDesign(url);
-    }
-
-    addScrapeItem(url, output, requestMode);
-    finishLoadingMessages();
-    const readyFilename = requestMode === 'design' ? 'DESIGN.md' : getFilenameFromUrl(url).filename;
-    setStatus(`Ready. ${readyFilename} created. Click the pill to preview.`);
+    const capture = (await response.json()) as Capture;
+    if (generation !== runId) return;
+    render(capture, plan);
+    lastPlan = plan;
+    pending.article.classList.remove('loading');
+    pending.content.textContent =
+      'Captured ' +
+      capture.title +
+      '. ' +
+      capture.sections.length +
+      ' sections and ' +
+      capture.links.length +
+      ' links found.' +
+      (plan.mode === 'build'
+        ? '\n\nExport an original animated Astro starter with the captured reference pack. It is a scaffold, not a completed AI implementation.'
+        : '') +
+      (plan.instruction
+        ? '\n\nYour brief is saved in the export. Custom instructions aren’t run.'
+        : '');
+    resultActions(pending.content, capture, plan);
   } catch (error) {
-    stopLoadingMessages();
-    setStatus((error as Error).message);
+    if (generation !== runId) return;
+    pending.article.classList.remove('loading');
+    pending.article.classList.add('error');
+    pending.content.textContent = controller.signal.aborted
+      ? controller.signal.reason === 'timeout'
+        ? 'Capture timed out. Try again.'
+        : 'Stopped waiting. The server may finish its bounded capture.'
+      : error instanceof Error
+        ? error.message
+        : 'Capture failed.';
+    const actions = document.createElement('div');
+    actions.className = 'message-actions';
+    actions.append(
+      action('Try again', () => {
+        prompt.value = raw;
+        prompt.focus();
+      }),
+    );
+    pending.content.append(actions);
+    messages.scrollTop = messages.scrollHeight;
   } finally {
-    if (button) button.disabled = false;
-    setModeToggleDisabled(false);
+    if (timeout !== undefined) window.clearTimeout(timeout);
+    if (generation === runId) {
+      active = undefined;
+      busy(false);
+    }
   }
+}
+form.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (active) return;
+  const raw = prompt.value.trim();
+  if (!raw) {
+    feedback('Enter a website URL or follow-up instruction.');
+    prompt.focus();
+    return;
+  }
+  try {
+    const plan = planPrompt(raw, mode, current?.source);
+    if (
+      current &&
+      lastPlan &&
+      plan.url === current.source &&
+      !/https?:\/\//i.test(raw) &&
+      plan.scope === lastPlan.scope
+    ) {
+      activate();
+      message('user', raw);
+      prompt.value = '';
+      lastPlan = plan;
+      tab(plan.mode === 'explore' ? 'pages' : plan.mode === 'capture' ? 'content' : 'design');
+      const result = message(
+        'agent',
+        'Using the current capture. Your brief is preserved with the export; arbitrary instructions are not yet executed.',
+      );
+      resultActions(result.content, current, plan);
+      feedback('');
+      return;
+    }
+    void run(plan, raw);
+  } catch (error) {
+    feedback(error instanceof Error ? error.message : 'Invalid input.');
+    prompt.focus();
+  }
+});
+el('cancel').addEventListener('click', () => active?.abort('cancelled'));
+document.querySelectorAll<HTMLButtonElement>('[data-example]').forEach((button) =>
+  button.addEventListener('click', () => {
+    const example = button.dataset.example;
+    setMode(example === 'pack' ? 'inspect' : (example as StudioMode));
+    prompt.placeholder =
+      example === 'capture'
+        ? 'https://example.com — extract the main content'
+        : example === 'inspect'
+          ? 'https://example.com — inspect typography and layout'
+          : 'https://example.com — capture a context pack';
+    prompt.focus();
+  }),
+);
+el('pack').addEventListener('click', () => {
+  if (current) exportPack(current, lastPlan?.instruction ?? '');
+});
+el('markdown').addEventListener('click', () => {
+  if (current) download('content.md', current.markdown, 'text/markdown');
+});
+el('design-download').addEventListener('click', () => {
+  if (current) download('DESIGN.md', designMarkdown(current), 'text/markdown');
+});
+el('tokens-download').addEventListener('click', () => {
+  if (current) download('tokens.json', JSON.stringify(current.tokens, null, 2), 'application/json');
+});
+el('links-download').addEventListener('click', () => {
+  if (current) download('links.json', JSON.stringify(current.links, null, 2), 'application/json');
+});
+el('image-download').addEventListener('click', () => {
+  if (current?.screenshot)
+    download(
+      'preview.jpg',
+      Uint8Array.from(atob(current.screenshot.data), (c) => c.charCodeAt(0)),
+      'image/jpeg',
+    );
+});
+el('copy').addEventListener('click', async () => {
+  if (!current) return;
+  try {
+    await navigator.clipboard.writeText(current.markdown);
+    feedback('Content copied.');
+  } catch {
+    feedback('Clipboard access was denied. Use Download instead.');
+  }
+});
+el('reset').addEventListener('click', () => {
+  dialog.showModal();
+  el('keep-session').focus();
+});
+el('keep-session').addEventListener('click', () => dialog.close());
+el('discard-session').addEventListener('click', () => {
+  ++generation;
+  active?.abort();
+  active = undefined;
+  current = undefined;
+  lastPlan = undefined;
+  clearDesign();
+  messages.replaceChildren();
+  favicon.hidden = true;
+  favicon.removeAttribute('src');
+  document.body.classList.remove('active', 'has-artifact');
+  setSkyVisible(true);
+  el('welcome').hidden = false;
+  followUp.value = '';
+  setCompact(false);
+  messages.hidden = true;
+  el('reset').hidden = true;
+  el('workbench').hidden = true;
+  image.removeAttribute('src');
+  [
+    'content',
+    'pages',
+    'design',
+    'section-style',
+    'section-text',
+    'source-title',
+    'source-url',
+    'warnings',
+  ].forEach((id) => el(id).replaceChildren());
+  select.replaceChildren();
+  el('source-url').removeAttribute('href');
+  prompt.value = '';
+  setMode('auto');
+  busy(false);
+  feedback('');
+  dialog.close();
+  prompt.focus();
 });

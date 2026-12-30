@@ -1,16 +1,38 @@
 :root {
-  --bg: #f9fafb;
-  --card: #ffffff;
-  --text: #111827;
-  --subtle: #4b5563;
-  --border: #d1d5db;
-  --focus: #2563eb;
-  --radius: 0.75rem;
+  color-scheme: dark;
+  --canvas: light-dark(#f5f3ee, #101116);
+  --surface: light-dark(#fcfbf7, #1b1c23);
+  --raised: light-dark(#efeee9, #252630);
+  --ink: light-dark(#202028, #f6f5fa);
+  --muted: light-dark(#565862, #bbbdca);
+  --line: light-dark(#dcdad3, #393a46);
+  --error: light-dark(#992c42, #ff9dab);
+  --on-accent: light-dark(white, #14141c);
+  --tint: color-mix(in srgb, var(--accent) 13%, var(--surface));
+  --finish: linear-gradient(165deg, #ffffff0e, transparent 37%), var(--surface);
+  --night: #070c20;
+  --starlight: #dbe4ff;
+  --spectrum: #ff476c, #ff8b43, #ffe353, #47ff95, #19f5e3, #4093ff, #895aff, #f353f5;
+  --radius: 22px;
+  --shadow: inset 0 1px 0 #ffffff17, 0 15px 46px light-dark(#34302a0e, #0003);
+  --font: 'Aptos', 'Segoe UI', system-ui, sans-serif;
+  --mono: 'Cascadia Code', ui-monospace, monospace;
 }
-
-body {
-  font-family: Inter, system-ui, sans-serif;
-  background: var(--bg);
-  color: var(--text);
-  line-height: 1.5;
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+[data-accent='violet'] {
+  --accent: light-dark(#5d42b7, #baabff);
+}
+[data-accent='blue'] {
+  --accent: light-dark(#155bb2, #80baff);
+}
+[data-accent='teal'] {
+  --accent: light-dark(#006c62, #5cdec7);
+}
+[data-accent='amber'] {
+  --accent: light-dark(#895000, #ffbf68);
+}
+[data-accent='rose'] {
+  --accent: light-dark(#ab305f, #ff98b9);
 }

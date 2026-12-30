@@ -6,5 +6,8 @@ services:
     rootDir: .
     autoDeploy: true
     envVars:
+      - key: NODE_ENV
+        value: production
+      # CAPTURE_PUBLIC_EGRESS_ENFORCED is intentionally not enabled here.
       - key: GROQ_API_KEY
         sync: false
