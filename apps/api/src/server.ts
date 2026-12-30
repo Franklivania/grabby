@@ -15,6 +15,10 @@ const WEBGL_UNSUPPORTED_MESSAGE =
   'Seems like WebGL2 is not supported by your browser 😰 Please update it to access the experience.';
 const LOCAL_DEV_ALLOWED_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
 
+if (!process.env.GROQ_API_KEY) {
+  throw new Error('GROQ_API_KEY is required for /design endpoint');
+}
+
 type WebGlPageMetrics = {
   canvasCount: number;
   webglContextCount: number;
