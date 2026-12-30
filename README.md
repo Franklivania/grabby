@@ -1,6 +1,6 @@
-# Grabby
+# Grabby Studio
 
-Grabby is a URL-to-Markdown extractor. It renders pages with Playwright, extracts visible text and links, and returns a downloadable `.md` file.
+Grabby is evolving into an ephemeral web-to-context studio. Capture content, inspect observed design tokens and sections, discover same-site links, and export a context pack or generic original Astro starter. See [STUDIO-OVERHAUL.md](STUDIO-OVERHAUL.md) for the implementation, setup, deployment gate, and roadmap. The legacy Markdown endpoint remains available; the new UI requires the studio capture API.
 
 ![Grabby logo](https://res.cloudinary.com/dgtoh3s2a/image/upload/v1777301965/grabby_uwvtql.png)
 
@@ -83,28 +83,16 @@ Use this only for quick debugging. On some Windows hosts, Playwright can fail to
   - `bun run dev:api:docker:logs`
 - Keep acceptance validation in parity mode (Docker API), not host-only mode.
 
-## Usage
+## Studio usage
 
-1. Start the monorepo with `bun run dev`
-2. Open the web app
-3. Enter a URL and submit
-4. Wait for `Ready`
-5. Preview markdown in the side panel
-6. Use `Copy Markdown`, `Open Split View`, or `Download Markdown`
+1. Start the local monorepo with Docker parity or host mode.
+2. Paste a public HTTP(S) URL with a short brief into the composer.
+3. Use Auto, Capture, Inspect, Explore, or Build to choose the workflow.
+4. Review the Content, Visual, Design and Pages tabs.
+5. Copy or download an artifact, export the context ZIP, or export an original Astro scaffold in Build mode.
+6. Start a new session to discard the temporary state. There is no account or persistent history.
 
-### Loading and progress
-
-- The web app uses staged loading messages while scraping is in progress.
-- A spinner animation is shown until the API response is complete.
-- On success, the status transitions to `Ready`.
-
-### WebGL-heavy page behavior
-
-- The API checks rendered page signals for WebGL-heavy experiences.
-- If the target is classified as WebGL-heavy, markdown generation is skipped.
-- The UI displays:
-  - `Seems like WebGL2 is not supported by your browser 😰 Please update it to access the experience.`
-
+The new endpoint is production-gated until network egress restrictions are enforced. See STUDIO-OVERHAUL.md before deploying. Legacy /scrape remains available; it is not used by the studio UI.
 ## Quality Commands
 
 ```bash
