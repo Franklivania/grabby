@@ -31,6 +31,9 @@
     "apps/web": {
       "name": "@grabby/web",
       "version": "0.0.1",
+      "dependencies": {
+        "@grabby/core": "workspace:*",
+      },
       "devDependencies": {
         "sass": "^1.87.0",
         "vite": "^6.3.5",

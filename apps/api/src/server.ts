@@ -3,7 +3,8 @@ import { Readable } from 'node:stream';
 import { chromium, type Browser, type LaunchOptions, type Page } from 'playwright';
 import { extractDesignTokens, extractFromSnapshot, type DomSnapshotNode } from '@grabby/core';
 import cors from '@fastify/cors';
-import { generateDesignMd } from './design-ai';
+import { capturePage, withPublicPage } from './capture';
+import { validatePublicUrl } from './public-url';
 
 const app = Fastify({ logger: true });
 const PORT = Number(process.env.PORT ?? 3001);
@@ -13,10 +14,6 @@ const BROWSER_LAUNCH_TIMEOUT_MS = 30000;
 const WEBGL_UNSUPPORTED_MESSAGE =
   'Seems like WebGL2 is not supported by your browser 😰 Please update it to access the experience.';
 const LOCAL_DEV_ALLOWED_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
-
-if (!process.env.GROQ_API_KEY) {
-  throw new Error('GROQ_API_KEY is required for /design endpoint');
-}
 
 type WebGlPageMetrics = {
   canvasCount: number;
@@ -272,30 +269,96 @@ app.post<{ Body: { url?: string } }>('/scrape', async (request, reply) => {
   }
 });
 
+// Studio capture is deliberately opt-in on public production deployments.
+// URL validation alone is not a DNS-rebinding-safe network boundary.
+const captureDisabled =
+  (process.env.NODE_ENV === 'production' || process.env.RENDER === 'true') &&
+  process.env.CAPTURE_PUBLIC_EGRESS_ENFORCED !== 'true';
+let captureBusy = false;
+app.post<{ Body: { url?: string; scope?: 'main' | 'full' } }>(
+  '/capture',
+  {
+    bodyLimit: 8192,
+    schema: {
+      body: {
+        type: 'object',
+        required: ['url'],
+        additionalProperties: false,
+        properties: {
+          url: { type: 'string', minLength: 1, maxLength: 2048 },
+          scope: { type: 'string', enum: ['main', 'full'] },
+        },
+      },
+    },
+  },
+  async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (captureDisabled) {
+      return reply
+        .status(503)
+        .send({ error: 'Studio capture is not enabled on this deployment yet.' });
+    }
+    if (captureBusy)
+      return reply
+        .status(429)
+        .header('Retry-After', '10')
+        .send({ error: 'The capture service is busy. Retry shortly.' });
+    const { url, scope = 'main' } = request.body;
+    if (!url) return reply.status(400).send({ error: 'A URL is required.' });
+    try {
+      await validatePublicUrl(url);
+    } catch {
+      return reply
+        .status(400)
+        .send({ error: 'Use a supported public HTTP(S) website without authentication.' });
+    }
+    if (captureBusy)
+      return reply
+        .status(429)
+        .header('Retry-After', '10')
+        .send({ error: 'The capture service is busy. Retry shortly.' });
+    captureBusy = true;
+    let browser: Browser | undefined;
+    try {
+      browser = await launchBrowserWithFallback(request.log);
+      const capture = await capturePage(browser, url, scope);
+      return reply.send(capture);
+    } catch {
+      return reply.status(502).send({
+        error:
+          'The website could not be captured within the service limits. Check the URL or retry.',
+      });
+    } finally {
+      await browser?.close().catch(() => undefined);
+      captureBusy = false;
+    }
+  },
+);
 app.post<{ Body: { url?: string } }>('/design', async (request, reply) => {
-  const bodyUrl = request.body?.url;
-  if (!bodyUrl) {
-    return reply.status(400).send({ error: 'A url field is required.' });
-  }
-
-  let target: URL;
+  reply.header('Cache-Control', 'no-store');
+  if (captureDisabled || !process.env.GROQ_API_KEY)
+    return reply
+      .status(503)
+      .send({ error: 'AI design generation is not configured on this server.' });
+  const url = request.body?.url;
+  if (typeof url !== 'string' || url.length > 2048)
+    return reply.status(400).send({ error: 'A public URL is required.' });
   try {
-    target = validateUrl(bodyUrl);
-  } catch (error) {
-    return reply.status(400).send({ error: (error as Error).message });
+    await validatePublicUrl(url);
+  } catch {
+    return reply.status(400).send({ error: 'Use a public HTTP(S) website.' });
   }
-
-  let browser: Browser | null = null;
-  let page: Page | null = null;
-
+  if (captureBusy)
+    return reply
+      .status(429)
+      .header('Retry-After', '10')
+      .send({ error: 'The capture service is busy. Retry shortly.' });
+  captureBusy = true;
+  let browser: Browser | undefined;
   try {
+    const { generateDesignMd } = await import('./design-ai');
     browser = await launchBrowserWithFallback(request.log);
-    page = await browser.newPage();
-
-    await page.goto(target.toString(), { waitUntil: 'networkidle', timeout: REQUEST_TIMEOUT_MS });
-    await waitForDomSilence(page);
-
-    const rawData = await extractDesignTokens(page);
+    const rawData = await withPublicPage(browser, url, extractDesignTokens);
     const stream = new Readable({
       read() {
         // data is pushed asynchronously from generateDesignMd
@@ -329,12 +392,8 @@ app.post<{ Body: { url?: string } }>('/design', async (request, reply) => {
         'Unable to generate DESIGN.md right now. Browser launch failed, model streaming failed, or request timed out.',
     });
   } finally {
-    if (page) {
-      await page.close();
-    }
-    if (browser) {
-      await browser.close();
-    }
+    await browser?.close().catch(() => undefined);
+    captureBusy = false;
   }
 });
 

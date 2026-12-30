@@ -18,20 +18,21 @@ export const getFilenameFromUrl = (url: string): ScrapeFilename => {
 
 export const getApiBaseUrl = (): string => API_BASE_URL;
 
-export const scrapeDesign = async (url: string): Promise<string> => {
+export const scrapeDesign = async (url: string, signal?: AbortSignal): Promise<string> => {
   if (!API_BASE_URL) {
     throw new Error('VITE_API_BASE_URL is not configured. Please set it in the web environment.');
   }
 
   const response = await fetch(`${API_BASE_URL}/design`, {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url }),
   });
 
   if (!response.ok) {
-    const errorText = await response.text().catch(() => '');
-    throw new Error(errorText || `Design generation failed: ${response.status}`);
+    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error || `Design generation failed: ${response.status}`);
   }
 
   const reader = response.body?.getReader();
